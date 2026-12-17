@@ -1,4 +1,4 @@
-﻿using System.Net;
+using System.Net;
 using System.Net.Sockets;
 using System.Net.Security;
 using System.Text;
@@ -364,6 +364,14 @@ public partial class ConfigProxy
         string payloadStr = Encoding.UTF8.GetString(payload);
         var configObject = JsonSerializer.Deserialize<JsonNode>(payload);
 
+        // 最小模式：只改 Vanguard 相关键，不触碰 mailbox/rms/chat/geopass 等 URL。
+        // 旧实现把这些服务地址全部改到本地代理端口，一旦任何一个本地代理没跟上，
+        // Riot Client 的 UI 进程就会因为连不上服务而根本起不来（表现为只有
+        // RiotClientServices 在跑、界面不出现）。
+        bool minimal = LeaguePatchCollectionUX.SettingsManager.ConfigSettings.MinimalConfig;
+
+        if (!minimal)
+        {
         var GeopassUrlNode = configObject?["keystone.player-affinity.playerAffinityServiceURL"];
         if (GeopassUrlNode != null)
         {
@@ -435,6 +443,8 @@ public partial class ConfigProxy
                 }
             }
         }
+
+        } // end if (!minimal)
 
         if (LeaguePatchCollectionUX.SettingsManager.ConfigSettings.Novgk)
         {

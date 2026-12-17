@@ -9,9 +9,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Version>6.3.2</Version>
     <ApplicationIcon>Resources\LPC.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DebugType>none</DebugType>
-    <PlatformTarget>AnyCPU</PlatformTarget>
+    <!-- 外部注入必须与目标进程同位数：RiotClientServices.exe 是 x64，本进程也固定 x64，
+         否则远程 LoadLibraryW 地址解析（kernel32 RVA 重算）不成立 -->
+    <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
 
   <ItemGroup>

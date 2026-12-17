@@ -24,6 +24,9 @@ public class LeagueProxy
     public static int LcuNavPort { get; private set; }
     public static int PlatformPort { get; private set; }
 
+    /// <summary>代理栈是否已启动（决定 --client-config-url 能不能真的被服务）。</summary>
+    public static bool IsRunning => _ServerCTS is not null;
+
     static LeagueProxy()
     {
         _ChatProxy = new XMPPProxy();

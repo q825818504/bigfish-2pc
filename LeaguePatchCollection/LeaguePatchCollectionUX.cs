@@ -56,6 +56,17 @@ namespace LeaguePatchCollection
 
             await LeagueProxy.Start();
 
+            // LPC 一打开就挂上 LeagueClient 补丁线程：不再依赖用户先点 LAUNCH CLIENT。
+            // 线程内部用特征扫描定位（不写死 RVA），LeagueClient 每次启动都会自动打补丁。
+            try
+            {
+                Trace.WriteLine("[VG] auto patcher on shown: " + VanguardBypass.StartLcuPatcher());
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("[VG] auto patcher failed: " + ex.Message);
+            }
+
             await Task.Delay(1000);
 
             StartButton.Enabled = true;
@@ -178,15 +189,22 @@ namespace LeaguePatchCollection
             //      （RiotClientServices.exe 静态导入 VERSION.dll，会在读配置之前加载它）
             //   2) 起后台线程，等 LeagueClient.exe 出现后给它打两处 jns->jmp
             // 关掉客户端（CloseClientsButton_Click）时会撤除，回到原生行为。
+            // 只对“本程序启动的这一次会话”启用 Vanguard 绕过，加载方式已改成外部注入：
+            //   1) vghook.dll 释放到 %LOCALAPPDATA%\LeaguePatchCollection\hook，不进 Riot 安装目录
+            //   2) 挂起启动 RiotClientServices.exe → 远程 LoadLibraryW 注入 → ResumeThread
+            //   3) 后台线程等 LeagueClient.exe 出现后给它打两处 jns->jmp
+            //
+            // 为什么不再用目录劫持：Riot 自更新全量校验安装目录，version.dll 会被判成
+            // extra file 并尝试删除；它正被客户端映射时删除失败，界面就弹
+            // “Riot客户端正在运行中，无法安装”。外部注入不落任何文件，此坑彻底消失。
             try
             {
-                string depBypass = VanguardBypass.Deploy();
                 string depPatcher = VanguardBypass.StartLcuPatcher();
-                Trace.WriteLine("[INFO] vanguard bypass: " + depBypass + " | " + depPatcher);
+                Trace.WriteLine("[INFO] vanguard bypass (external inject): " + depPatcher);
                 try
                 {
                     File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"),
-                        DateTime.Now.ToString("HH:mm:ss.fff") + " vanguard-bypass: " + depBypass + " | " + depPatcher + Environment.NewLine);
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " vanguard-inject: " + depPatcher + Environment.NewLine);
                 }
                 catch { }
             }
@@ -203,7 +221,7 @@ namespace LeaguePatchCollection
             {
                 var launchSw = System.Diagnostics.Stopwatch.StartNew();
                 try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"), DateTime.Now.ToString("HH:mm:ss.fff") + " path=LAUNCH (restart)" + Environment.NewLine); } catch { }
-                var proc = LeagueProxy.LaunchRCS(argsArray, useConfigProxy);
+                var proc = VanguardBypass.LaunchInjected(argsArray, useConfigProxy);
                 launchSw.Stop();
                 try
                 {
@@ -218,7 +236,7 @@ namespace LeaguePatchCollection
                 if (proc == null)
                 {
                     MessageBox.Show(
-                        "无法启动 Riot Client。\r\n\r\n请确认已安装 Riot Client，或尝试以管理员身份运行本程序。",
+                        "无法启动 Riot Client。\r\n\r\n" + (RiotClient.LastError ?? "原因未知。"),
                         "League Patch Collection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
@@ -254,7 +272,7 @@ namespace LeaguePatchCollection
 
         private void CloseClientsButton_Click(object sender, EventArgs e)
         {
-            // 顺序很关键：先把进程杀干净，version.dll 才会释放，否则删除会 Access denied
+            // 先杀进程：注入的模块随进程释放；安装目录里的历史残骸也正是因为进程占用才删不掉
             VanguardBypass.StopLcuPatcher();
             ProcessUtil.TerminateRiotServices();
 
@@ -311,15 +329,104 @@ namespace LeaguePatchCollection
 
         private async void RemoveVgk_Click(object sender, EventArgs e)
         {
-            // 按钮保留，卸载动作先停用（后续会重新安排它的行为）。
+            // = Uninstall Vanguard =
             //
-            // 原实现调用 ProcessUtil.RemoveVanguard()，会删除
-            // C:\Program Files\Riot Vanguard 整个目录。一旦 vgrl.dll 没了，
-            // Riot Client 的 vanguard 依赖检查就会失败（dependency status=2），
-            // 左下角立刻从 Play 变成 Update 并弹 "Install Vanguard"。
-            // 所以这里只留占位，不执行任何文件删除。
-            await Task.CompletedTask;
-            Trace.WriteLine(" [INFO] RemoveVgk clicked: uninstall action disabled (placeholder button).");
+            // 行为移植自 NoVgkLauncher.exe 的 Setup.RemoveVanguard（.NET 9 单文件，
+            // 已 IL 还原）：候选路径探测（%ProgramFiles%/%ProgramFiles(x86)%/C:\Riot Games
+            // 下的 Riot Vanguard\installer.exe、uninstall.exe、RiotClientServices.exe）
+            // → 退化查注册表 Uninstall 项与 vgk/vgc/RiotVanguard/vgtray 进程
+            // → Process.Start(<卸载器>, "--quiet") → 轮询安装目录消失。
+            //
+            // 与原版的差别（本按钮要满足的三条）：
+            //   1) 全程 CreateNoWindow + UseShellExecute=false，不出现任何 cmd 窗口，
+            //      卸载器输出重定向进 lpc.log；
+            //   2) 一次点击 = 一次卸载，成功后本会话锁定，不再重复执行；
+            //   3) 没有任何后台监控/循环守护，动作结束线程即退出。
+            //
+            // 卸载完 Vanguard 后，Riot Client 的依赖检查会认为缺反作弊（status=2）。
+            // 想正常启动就勾上 Disable Vanguard —— 那条路走空壳服务 + 依赖补丁，正好补这个洞。
+            if (!RemoveVgk.Enabled)
+            {
+                return;
+            }
+
+            string originalText = RemoveVgk.Text;
+            RemoveVgk.Enabled = false;
+            RemoveVgk.Text = "Uninstalling...";
+
+            void Log(string line)
+            {
+                string text = $"{DateTime.Now:HH:mm:ss.fff} [VG] {line}";
+                Trace.WriteLine(text);
+                try
+                {
+                    File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"),
+                        text + Environment.NewLine);
+                }
+                catch { }
+            }
+
+            try
+            {
+                var report = await VanguardUninstaller.RunOnceAsync(Log);
+
+                switch (report.Outcome)
+                {
+                    case VanguardUninstallOutcome.Succeeded:
+                        RemoveVgk.Text = "Vanguard Uninstalled";
+                        MessageBox.Show(
+                            "Vanguard 已卸载。\n\n" +
+                            "下一步：勾选 Disable Vanguard 再启动客户端，\n" +
+                            "否则 Riot Client 会把依赖状态判成 2 并提示安装反作弊。",
+                            "League Patch Collection", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        break;
+
+                    case VanguardUninstallOutcome.AlreadyHandled:
+                        // 本次会话已经卸过一次（或同一个卸载还没结束），不再重复动作。
+                        if (VanguardUninstaller.HasCompletedOnce)
+                        {
+                            RemoveVgk.Text = "Vanguard Uninstalled";
+                        }
+                        else
+                        {
+                            RemoveVgk.Text = originalText;
+                            RemoveVgk.Enabled = true;
+                        }
+                        MessageBox.Show(report.Message, "League Patch Collection",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        break;
+
+                    case VanguardUninstallOutcome.NotInstalled:
+                        RemoveVgk.Text = originalText;
+                        RemoveVgk.Enabled = true;
+                        MessageBox.Show(
+                            "未检测到可卸载的 Vanguard。\n\n" +
+                            "本机的 vgk / vgc 只剩本程序登记的空壳服务项（LpcStub），\n" +
+                            "Riot Vanguard 目录里也只有给客户端做依赖检查的 vgrl.dll，\n" +
+                            "这是 Disable Vanguard 模式的既定状态，不是真实安装。",
+                            "League Patch Collection", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        break;
+
+                    default:
+                        RemoveVgk.Text = originalText;
+                        RemoveVgk.Enabled = true;
+                        MessageBox.Show(
+                            report.Message + "\n\n请确认：\n" +
+                            "  · 本程序以管理员身份运行\n" +
+                            "  · 没有客户端/反作弊进程占用安装目录\n" +
+                            "  · 必要时重启后再试一次",
+                            "League Patch Collection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($" [ERROR] RemoveVgk_Click failed: {ex}");
+                RemoveVgk.Text = originalText;
+                RemoveVgk.Enabled = true;
+                MessageBox.Show("卸载 Vanguard 失败: " + ex.Message, "League Patch Collection",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void DisableVanguard_CheckedChanged(object sender, EventArgs e)
@@ -572,6 +679,26 @@ namespace LeaguePatchCollection
                 string logFilePath = Path.Combine(logDirectory, "debug.log");
                 Trace.Listeners.Add(new TimestampedTextWriterTraceListener(logFilePath));
                 Trace.AutoFlush = true;
+
+                // ---- 无界面自测入口：脚本化验证“外部注入”链路，不依赖 UI 点击 ----
+                // 用法：LeaguePatchCollection.exe --inject-launch
+                // 结果写 lpc.log；hook 是否真的进了目标进程看 C:\vghook\vghook.log 的
+                // “=== attach pid=” 行。
+                if (args.Any(a => a.Equals("--inject-launch", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var sb = new System.Text.StringBuilder();
+                    sb.AppendLine("cli: inject-launch start");
+                    sb.AppendLine("  residue: " + VanguardBypass.CleanInstallDirResidue());
+                    ProcessUtil.TerminateRiotServices();
+                    sb.AppendLine("  vanguard-dep:" + Environment.NewLine + VanguardDependencyPatcher.Apply());
+                    sb.AppendLine("  patcher: " + VanguardBypass.StartLcuPatcher());
+                    var p = VanguardBypass.LaunchInjected(null, false);
+                    sb.AppendLine(p == null ? "  LAUNCH FAILED" : $"  LAUNCHED pid={p.Id}");
+                    try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"), sb.ToString()); } catch { }
+                    Trace.Write(sb.ToString());
+                    Environment.ExitCode = p == null ? 1 : 0;
+                    return;
+                }
 
                 ApplicationConfiguration.Initialize();
                 Application.Run(new LeaguePatchCollectionUX());

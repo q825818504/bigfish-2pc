@@ -12,22 +12,47 @@ namespace LeaguePatchCollection.RiotHelperLib
     /// <summary>
     /// Vanguard 绕过的“按需部署”部分。
     ///
-    /// 只作用于本程序启动的那一次客户端会话：
-    ///   Deploy()          —— 把内嵌的 vghook.dll 复制成 &lt;Riot Client&gt;\version.dll
-    ///                        （RiotClientServices.exe 静态导入 VERSION.dll，会在主代码前加载它）
-    ///   StartLcuPatcher() —— 后台线程等 LeagueClient.exe 出现，给它打两处 jns->jmp
-    ///   StopLcuPatcher()  —— 结束线程
-    ///   Undeploy()        —— 删掉 version.dll，恢复原始文件（如果有备份）
+    /// 加载方式：外部注入（挂起创建 RiotClientServices.exe → 远程 LoadLibraryW → Resume），
+    /// 不再往 Riot Client 安装目录写任何文件。旧方案把内嵌的 vghook.dll 落成
+    /// &lt;Riot Client&gt;\version.dll，会被 Riot 自更新判定为 extra file 并尝试删除；
+    /// 删除时该 DLL 正被进程映射，返回 error 5，于是弹出
+    /// “Riot客户端正在运行中，无法安装”。改成注入后安装目录永远干净。
     ///
-    /// 撤除之后，直接用桌面快捷方式启动客户端就不会带任何 hook，回到原生行为。
+    ///   EnsurePayloadOnDisk()     —— 把内嵌 vghook.dll 释放到 %LOCALAPPDATA%\LeaguePatchCollection\hook
+    ///   LaunchInjected()          —— 挂起创建并注入，然后恢复运行
+    ///   StartLcuPatcher()         —— 后台线程等 LeagueClient.exe，打两处 jns->jmp
+    ///   StopLcuPatcher()          —— 结束线程
+    ///   CleanInstallDirResidue()  —— 清掉安装目录里的历史残骸（version.dll / .lpcbak / .old）
     /// </summary>
     public static class VanguardBypass
     {
-        // version.dll 里 patch 的两处（VGC connect / VGC login 的 jns）
+        // LeagueClient.exe 里 patch 的两处（VGC connect / VGC login 的 jns）
+        //
+        // === 2026-12-16 更新：16.24.848.5056 ===
+        //   Riot 每两周更新一次，每次 RVA 都会挪（16.24.846→16.24.848 挪了 +0x140）。
+        //   所以这里只当“快速路径/兜底”，真正可靠的是下面的特征扫描 ScanPatches()。
+        //   connect: test eax,eax (85 C0) + jns 79 ??  → 79 改 EB
+        //   login  : test edi,edi (85 FF) + jns 79 ??  → 79 改 EB
         private static readonly (uint Rva, byte Expect, byte New, string Why)[] LcuPatches =
         {
-            (0x15f0905, 0x79, 0xEB, "VGC connect"),
-            (0x15f0a62, 0x79, 0xEB, "VGC login"),
+            (0x15e9c35, 0x79, 0xEB, "VGC connect"),
+            (0x15e9d92, 0x79, 0xEB, "VGC login"),
+        };
+
+        // ---- 跨版本特征（16.24.848 实测唯一命中）----
+        // 命中位置 +2 就是 jns / blob 起点。
+        private static readonly byte?[] PatVgcConnect =
+        {
+            0x85, 0xC0, 0x79, null, 0x8B, 0x4C, 0x24, 0x30, 0x89, 0x4C, 0x24, 0x20, 0x44, 0x8B, 0xC8, 0x4C, 0x8D, 0x05,
+        };
+        private static readonly byte?[] PatVgcLogin =
+        {
+            0x85, 0xFF, 0x79, null, 0x44, 0x8B, 0xCF, 0x4C, 0x8D, 0x05,
+        };
+        private static readonly byte?[] PatVgcBlob =
+        {
+            0xEB, 0x1A, 0x4C, 0x8D, 0x05, null, null, null, null, 0xBA, 0x02, 0x00, 0x00, 0x00, 0x33, 0xC9, 0xE8,
+            null, null, null, null, 0x48, 0x8D, 0x9E, 0x4C, 0x0F, 0x00, 0x00,
         };
 
         /// <summary>
@@ -45,11 +70,18 @@ namespace LeaguePatchCollection.RiotHelperLib
         ///   e8 8b 01 af fe         call <log>
         /// 改成 10 字节的 mov dword [rsi+0xF48],1 + 9 个 nop，正好在 0x15f0aa5 接回原流程。
         /// </summary>
-        private static readonly (uint Rva, byte[] Expect, byte[] New, string Why)[] BlobPatches =
+        private static readonly (uint Rva, byte?[] Expect, byte[] New, string Why)[] BlobPatches =
         {
             (
-                0x15f0a92,
-                new byte[] { 0x4c, 0x8d, 0x05, 0x2f, 0x24, 0x2b, 0x00, 0xba, 0x02, 0x00, 0x00, 0x00, 0x33, 0xc9, 0xe8, 0x8b, 0x01, 0xaf, 0xfe },
+                0x15e9dc2,
+                // 成功分支（"VGC connect+login OK"）：
+                //   4c 8d 05 <disp32>   lea  r8,[日志文本]
+                //   ba 02 00 00 00      mov  edx,2
+                //   33 c9               xor  ecx,ecx
+                //   e8 <rel32>          call <log>
+                // 替换成 mov dword [rsi+0xF48],1 + 9 nop，把会话状态直接写成 CONNECTED。
+                // disp32 / rel32 每次版本更新都会变，用 null 通配。
+                new byte?[] { 0x4c, 0x8d, 0x05, null, null, null, null, 0xba, 0x02, 0x00, 0x00, 0x00, 0x33, 0xc9, 0xe8, null, null, null, null },
                 new byte[] { 0xc7, 0x86, 0x48, 0x0f, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 },
                 "session state -> CONNECTED(1)"
             ),
@@ -109,9 +141,204 @@ namespace LeaguePatchCollection.RiotHelperLib
             return null;
         }
 
-        // ---------------- 部署 / 撤除 ----------------
+        // ---------------- 外部注入（默认路径） ----------------
 
-        /// <summary>把内嵌的 vghook.dll 部署成 Riot Client 目录下的 version.dll。</summary>
+        /// <summary>
+        /// 把内嵌的 vghook.dll 释放到本程序自己的目录（%LOCALAPPDATA%\LeaguePatchCollection\hook），
+        /// 绝不再落进 Riot Client 安装目录。
+        ///
+        /// 这是从“目录劫持”改成“外部注入”的关键：安装目录里一个多余文件都不能有，
+        /// 否则 Riot 的自更新会把它们当 extra file 清理，删不掉就报“客户端正在运行中”。
+        /// </summary>
+        public static string? EnsurePayloadOnDisk()
+        {
+            try
+            {
+                byte[]? payload = ReadEmbeddedHook();
+                if (payload == null)
+                {
+                    Log("EnsurePayloadOnDisk: 内嵌资源缺失");
+                    return null;
+                }
+
+                var dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "LeaguePatchCollection", "hook");
+                Directory.CreateDirectory(dir);
+
+                var target = Path.Combine(dir, "vghook.dll");
+
+                bool same = false;
+                if (File.Exists(target))
+                {
+                    try
+                    {
+                        var existing = File.ReadAllBytes(target);
+                        if (existing.Length == payload.Length)
+                        {
+                            same = true;
+                            for (int i = 0; i < payload.Length; i++)
+                            {
+                                if (existing[i] != payload[i]) { same = false; break; }
+                            }
+                        }
+                    }
+                    catch { same = false; }
+                }
+
+                if (!same)
+                {
+                    try
+                    {
+                        File.WriteAllBytes(target, payload);
+                    }
+                    catch (IOException)
+                    {
+                        // 上一次注入的进程还活着，文件正被映射：换唯一名字，绝不覆盖在用的映像
+                        target = Path.Combine(dir, "vghook_" + Guid.NewGuid().ToString("N")[..8] + ".dll");
+                        File.WriteAllBytes(target, payload);
+                    }
+                    Log("payload 已释放: " + target + " (" + payload.Length + " bytes)");
+                }
+
+                return target;
+            }
+            catch (Exception ex)
+            {
+                Log("EnsurePayloadOnDisk failed: " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 清理 Riot Client 安装目录里的历史残骸。
+        ///
+        /// 命中过的文件名：
+        ///   version.dll            —— 旧版目录劫持的 DLL（更新器判 extra file，删除时被锁 → 更新失败）
+        ///   version.dll.lpcbak     —— 旧版 Deploy() 留下的“原件”备份，同样算 extra file
+        ///   RiotClientServices.old —— 自更新把运行中的 exe 改名后的残留
+        ///
+        /// 带重试，因为刚 kill 完进程时句柄释放有延迟；仍失败就明确报出来，不再静默跳过
+        /// （上次 00:15:33 的 "Undeploy failed: Access denied" 就是这么把死锁固化的）。
+        /// </summary>
+        public static string CleanInstallDirResidue()
+        {
+            var dir = FindRiotClientDir();
+            if (dir == null)
+                return "[skip] Riot Client 目录未找到";
+
+            string[] names = { "version.dll", "version.dll.lpcbak", "RiotClientServices.old" };
+            var report = new System.Collections.Generic.List<string>();
+
+            foreach (var name in names)
+            {
+                var path = Path.Combine(dir, name);
+                if (!File.Exists(path)) continue;
+
+                bool ok = false;
+                for (int i = 0; i < 8 && !ok; i++)
+                {
+                    try { File.Delete(path); } catch { }
+                    ok = !File.Exists(path);
+                    if (!ok) Thread.Sleep(250);
+                }
+
+                report.Add(name + (ok ? " 已删除" : " 仍被占用"));
+                Log("清理残骸: " + name + (ok ? " [ok]" : " [locked]"));
+            }
+
+            if (report.Count == 0)
+                return "[clean] 安装目录无残骸";
+
+            if (report.Exists(r => r.Contains("仍被占用")))
+                return "[warn] " + string.Join(" | ", report) + "（退出客户端后重跑本程序）";
+
+            return "[ok] " + string.Join(" | ", report);
+        }
+
+        /// <summary>
+        /// 挂起启动 RiotClientServices.exe 并注入 hook，然后恢复运行。
+        ///
+        /// 与旧 <see cref="Deploy"/> 的区别：不在安装目录写任何文件，因此自更新永远
+        /// 不会把 hook 当成多余文件处理，也就不会再出现“客户端正在运行中，无法安装”。
+        /// 注入发生在主线程 Resume 之前，所有 hook（IAT / NtCreateFile / IsInstalled）
+        /// 都比客户端第一行业务代码更早生效。
+        /// </summary>
+        public static Process? LaunchInjected(System.Collections.Generic.IEnumerable<string>? args = null, bool useConfigProxy = false)
+        {
+            var dir = FindRiotClientDir();
+            if (dir == null)
+            {
+                Log("LaunchInjected: Riot Client 目录未找到");
+                return null;
+            }
+
+            var exe = Path.Combine(dir, "RiotClientServices.exe");
+            var payload = EnsurePayloadOnDisk();
+            if (payload == null)
+                return null;
+
+            // 启动前先清干净：既避免旧残骸让客户端自更新失败，也顺带验证目录是否已可写
+            var residue = CleanInstallDirResidue();
+            Log("启动前清理: " + residue);
+
+            // Vanguard 服务项空壳：客户端用 RegOpenKeyExW 判断反作弊是否就位，
+            // 键不存在时 status=ERROR_FILE_NOT_FOUND(2)，依赖状态随之变 2 并弹安装框。
+            var vgStub = VanguardServiceStub.Ensure() + " | " + VanguardServiceStub.EnsureVgc();
+            Log("vanguard 服务项: " + vgStub);
+
+            var argv = new System.Collections.Generic.List<string>();
+            if (useConfigProxy && !LeagueProxy.IsRunning)
+            {
+                // 代理没起来时把 --client-config-url 指过去只会让客户端加载配置失败，
+                // 保持和旧 LaunchRCS 一致的降级语义
+                Log("LaunchInjected: 请求了 config proxy 但代理未运行，降级为纯净启动");
+                useConfigProxy = false;
+            }
+            if (useConfigProxy)
+                argv.Add($"--client-config-url=http://127.0.0.1:{LeagueProxy.ConfigPort}");
+            if (args != null)
+                argv.AddRange(args);
+
+            if (!argv.Exists(a => a.StartsWith("--launch-product=", StringComparison.OrdinalIgnoreCase)))
+                argv.Add("--launch-product=league_of_legends");
+            if (!argv.Exists(a => a.StartsWith("--launch-patchline=", StringComparison.OrdinalIgnoreCase)))
+                argv.Add("--launch-patchline=live");
+
+            Log("inject-launch: " + exe + " " + string.Join(' ', argv));
+
+            var proc = ExternalInjector.LaunchInjected(exe, argv, dir, payload, out var detail);
+            Log("inject-launch result: " + detail);
+            return proc;
+        }
+
+        // ---------------- 目录劫持（旧方案，保留兼容） ----------------
+
+        private static byte[]? ReadEmbeddedHook()
+        {
+            try
+            {
+                const string resName = "LeaguePatchCollection.Resources.vghook.dll";
+                using var s = typeof(VanguardBypass).Assembly.GetManifestResourceStream(resName);
+                if (s == null) return null;
+                using var ms = new MemoryStream();
+                s.CopyTo(ms);
+                return ms.ToArray();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 【已弃用】把内嵌的 vghook.dll 部署成 Riot Client 目录下的 version.dll。
+        ///
+        /// 这条老路径会制造“客户端正在运行中，无法安装”死锁：Riot 自更新全量校验安装目录，
+        /// 把 version.dll 判成 extra file 并删除；删除时它正被客户端进程映射 → error 5 →
+        /// partial repair 失败 → 报错。请改用 <see cref="LaunchInjected"/>。
+        /// </summary>
+        [Obsolete("目录劫持会让 Riot 自更新报“客户端正在运行中”，请改用 LaunchInjected()")]
         public static string Deploy()
         {
             var dir = FindRiotClientDir();
@@ -123,21 +350,12 @@ namespace LeaguePatchCollection.RiotHelperLib
 
             try
             {
-                // 目标已存在且是我们的 hook（大小一致）就不重复部署
-                var resName = "LeaguePatchCollection.Resources.vghook.dll";
-                byte[] payload;
-                using (var s = typeof(VanguardBypass).Assembly.GetManifestResourceStream(resName))
-                {
-                    if (s == null)
-                        return "[error] 内嵌资源缺失: " + resName;
-                    using var ms = new MemoryStream();
-                    s.CopyTo(ms);
-                    payload = ms.ToArray();
-                }
+                byte[]? payload = ReadEmbeddedHook();
+                if (payload == null)
+                    return "[error] 内嵌资源缺失";
 
                 if (File.Exists(target))
                 {
-                    // 不能用大小判断（不同优化的 hook 可能大小相同），要比内容
                     bool same = false;
                     try
                     {
@@ -156,7 +374,6 @@ namespace LeaguePatchCollection.RiotHelperLib
                     if (same)
                         return "[skip] 已是当前 hook 版本: " + target;
 
-                    // 只有在没有备份时才把原文件挪开，避免覆盖掉真正的系统原件
                     if (!File.Exists(backup))
                         File.Move(target, backup);
                     else
@@ -174,37 +391,17 @@ namespace LeaguePatchCollection.RiotHelperLib
             }
         }
 
-        /// <summary>撤除 hook，恢复原始 version.dll。</summary>
+        /// <summary>
+        /// 撤除 hook：把安装目录里的残骸清干净。
+        ///
+        /// 不再“恢复 version.dll 原件”—— 那份原件本身也不在 Riot 清单里，恢复回去只会让
+        /// 下一次自更新继续报同一个错。现在这条路只负责删，不负责搬回来。
+        /// </summary>
         public static string Undeploy()
         {
-            var dir = FindRiotClientDir();
-            if (dir == null)
-                return "[error] Riot Client 目录未找到";
-
-            var target = Path.Combine(dir, "version.dll");
-            var backup = target + ".lpcbak";
-
-            try
-            {
-                if (!File.Exists(target))
-                    return "[skip] 未部署";
-
-                var len = new FileInfo(target).Length;
-                if (len != 179712 && !File.Exists(backup))
-                    return "[skip] 不是本程序的 hook（大小 " + len + "），保持原样";
-
-                File.Delete(target);
-                if (File.Exists(backup))
-                    File.Move(backup, target);
-
-                Log("hook removed: " + target);
-                return "[ok] 已撤除 hook";
-            }
-            catch (Exception ex)
-            {
-                Log("Undeploy failed: " + ex.Message);
-                return "[error] 撤除失败: " + ex.Message;
-            }
+            var report = CleanInstallDirResidue();
+            Log("Undeploy: " + report);
+            return report;
         }
 
         // ---------------- LeagueClient 内存补丁 ----------------
@@ -264,7 +461,9 @@ namespace LeaguePatchCollection.RiotHelperLib
 
         private static async Task PatchLoop(CancellationToken token)
         {
-            var done = new System.Collections.Generic.HashSet<string>();
+            var done = new HashSet<string>();
+            var located = new Dictionary<int, (uint Connect, uint Login, uint Blob)>();
+            var scanLastFail = new Dictionary<int, long>();
 
             while (!token.IsCancellationRequested)
             {
@@ -274,30 +473,65 @@ namespace LeaguePatchCollection.RiotHelperLib
                     if (procs.Length == 0)
                     {
                         done.Clear();
+                        located.Clear();
+                        scanLastFail.Clear();
                     }
                     else
                     {
                         var pid = procs[0].Id;
                         done.RemoveWhere(k => !k.StartsWith(pid + ":", StringComparison.Ordinal));
+                        if (located.Count > 0 && !located.ContainsKey(pid)) located.Clear();
+                        if (scanLastFail.Count > 0 && !scanLastFail.ContainsKey(pid)) scanLastFail.Clear();
 
                         await Task.Delay(150, token).ConfigureAwait(false);
 
-                        foreach (var p in LcuPatches)
+                        // 1) 特征扫描优先：Riot 每次更新都会挪 RVA（16.24.846→848 挪 +0x140），
+                        //    但三段指令模式没变。扫一次记住，进程退出才重来。
+                        if (!located.ContainsKey(pid))
                         {
-                            var key = pid + ":" + p.Rva.ToString("X");
-                            if (done.Contains(key)) continue;
-
-                            if (TryPatch(pid, p.Rva, p.Expect, p.New, p.Why))
-                                done.Add(key);
+                            long now = Environment.TickCount64;
+                            bool canScan = !scanLastFail.TryGetValue(pid, out long last) || now - last >= 3000;
+                            if (canScan)
+                            {
+                                var scan = ScanPatches(pid);
+                                if (scan is not null)
+                                {
+                                    located[pid] = scan.Value;
+                                    Log($"[scan] 特征定位: connect=0x{scan.Value.Connect:X} login=0x{scan.Value.Login:X} blob=0x{scan.Value.Blob:X}");
+                                }
+                                else
+                                {
+                                    scanLastFail[pid] = now;
+                                }
+                            }
                         }
 
-                        foreach (var b in BlobPatches)
+                        if (located.TryGetValue(pid, out var loc))
                         {
-                            var key = pid + ":blob:" + b.Rva.ToString("X");
-                            if (done.Contains(key)) continue;
+                            if (TryPatch(pid, loc.Connect, 0x79, 0xEB, "VGC connect")) done.Add(pid + ":c");
+                            if (TryPatch(pid, loc.Login, 0x79, 0xEB, "VGC login")) done.Add(pid + ":l");
+                            if (TryPatchBlob(pid, loc.Blob, BlobPatches[0].Expect, BlobPatches[0].New, "session state -> CONNECTED(1)")) done.Add(pid + ":b");
+                        }
+                        else
+                        {
+                            // 2) 固定 RVA 兜底（扫描还没成功时）
+                            foreach (var p in LcuPatches)
+                            {
+                                var key = pid + ":" + p.Rva.ToString("X");
+                                if (done.Contains(key)) continue;
 
-                            if (TryPatchBlob(pid, b.Rva, b.Expect, b.New, b.Why))
-                                done.Add(key);
+                                if (TryPatch(pid, p.Rva, p.Expect, p.New, p.Why))
+                                    done.Add(key);
+                            }
+
+                            foreach (var b in BlobPatches)
+                            {
+                                var key = pid + ":blob:" + b.Rva.ToString("X");
+                                if (done.Contains(key)) continue;
+
+                                if (TryPatchBlob(pid, b.Rva, b.Expect, b.New, b.Why))
+                                    done.Add(key);
+                            }
                         }
                     }
                 }
@@ -312,30 +546,21 @@ namespace LeaguePatchCollection.RiotHelperLib
         }
 
         /// <summary>
-        /// 把 .rdata 里的 "IN_PROGRESS" 字面量改写为 "CONNECTED"。
-        ///
-        /// 实测：给 VGC connect / login 打完 jns 短路后，/lol-vanguard/v1/session 仍然返回
-        /// {"state":"IN_PROGRESS"}，而 UI 就是按这个字段把 Play 置灰的
-        /// （availability 接口本身返回 isAvailable=true）。
-        /// 该字面量在二进制里只出现一次（信誉机制去重），改它就是直接换掉序列化输出。
-        /// "IN_PROGRESS" 占 12 字节（含结尾 NUL），写 "CONNECTED\0" 共 10 字节，不会波及相邻字符串。
+        /// 在 LeagueClient 的 .text 里扫描三条指令特征，返回三处补丁的 RVA。
+        /// 全特征要求唯一命中，命中 +2 即 jns / blob 起点。
+        /// 失败返回 null（调用方回退固定 RVA）。
         /// </summary>
-        private static readonly uint InProgressLiteralRva = 0x171eab0;
-
-        private static bool TryPatchLiteral(int pid)
+        private static (uint Connect, uint Login, uint Blob)? ScanPatches(int pid)
         {
-            const string OldText = "IN_PROGRESS";
-            const string NewText = "CONNECTED";
-
             IntPtr h = IntPtr.Zero;
             try
             {
                 h = Native.OpenProcess(Native.PROCESS_ALL, false, pid);
-                if (h == IntPtr.Zero) return false;
+                if (h == IntPtr.Zero) return null;
 
                 var mods = new IntPtr[1024];
                 if (!Native.EnumProcessModulesEx(h, mods, (uint)(mods.Length * IntPtr.Size), out var needed, Native.LIST_MODULES_ALL))
-                    return false;
+                    return null;
 
                 int count = (int)(needed / (uint)IntPtr.Size);
                 IntPtr baseAddr = IntPtr.Zero;
@@ -348,43 +573,57 @@ namespace LeaguePatchCollection.RiotHelperLib
                     baseAddr = mods[i];
                     break;
                 }
-                if (baseAddr == IntPtr.Zero) return false;
+                if (baseAddr == IntPtr.Zero) return null;
 
-                var addr = IntPtr.Add(baseAddr, (int)InProgressLiteralRva);
+                // PE 头 → .text 节
+                var hdr = new byte[0x1000];
+                if (!Native.ReadProcessMemory(h, baseAddr, hdr, (IntPtr)hdr.Length, out var got) || got.ToInt64() < 0x100)
+                    return null;
+                int peOff = BitConverter.ToInt32(hdr, 0x3C);
+                if (peOff <= 0 || peOff + 0x40 > hdr.Length) return null;
+                int nsec = BitConverter.ToInt16(hdr, peOff + 6);
+                int optSize = BitConverter.ToInt16(hdr, peOff + 20);
+                int secOff = peOff + 24 + optSize;
 
-                // 读原值核对
-                var cur = new byte[32];
-                if (!Native.ReadProcessMemory(h, addr, cur, (IntPtr)cur.Length, out var got) || got.ToInt64() < 12)
-                    return false;
-
-                var oldBytes = System.Text.Encoding.ASCII.GetBytes(OldText + "\0");
-                for (int i = 0; i < oldBytes.Length; i++)
+                for (int i = 0; i < nsec; i++)
                 {
-                    if (cur[i] != oldBytes[i])
+                    int o = secOff + i * 40;
+                    if (o + 40 > hdr.Length) return null;
+                    string name = Encoding.ASCII.GetString(hdr, o, 8).TrimEnd('\0');
+                    if (name != ".text") continue;
+
+                    uint vsize = BitConverter.ToUInt32(hdr, o + 8);
+                    uint vaddr = BitConverter.ToUInt32(hdr, o + 12);
+                    if (vsize == 0 || vsize > 64 * 1024 * 1024) return null;
+
+                    var buf = new byte[vsize];
+                    if (!Native.ReadProcessMemory(h, IntPtr.Add(baseAddr, (int)vaddr), buf, (IntPtr)vsize, out var got2)
+                        || got2.ToInt64() < vsize)
+                        return null;
+
+                    int c = IndexOfPattern(buf, PatVgcConnect);
+                    int l = IndexOfPattern(buf, PatVgcLogin);
+                    int b = IndexOfPattern(buf, PatVgcBlob);
+                    if (c < 0 || l < 0 || b < 0)
                     {
-                        Log($"[literal] 字节不匹配，跳过（got {System.Text.Encoding.ASCII.GetString(cur, 0, 12).TrimEnd('\0')}）");
-                        return false;
+                        Log($"[scan] 特征未命中 connect={c} login={l} blob={b}");
+                        return null;
                     }
+                    if (IndexOfPattern(buf, PatVgcConnect, c + 1) >= 0 ||
+                        IndexOfPattern(buf, PatVgcLogin, l + 1) >= 0 ||
+                        IndexOfPattern(buf, PatVgcBlob, b + 1) >= 0)
+                    {
+                        Log("[scan] 特征多处命中，拒绝猜测");
+                        return null;
+                    }
+                    return (vaddr + (uint)c + 2, vaddr + (uint)l + 2, vaddr + (uint)b + 2);
                 }
-
-                if (!Native.VirtualProtectEx(h, addr, (IntPtr)16, Native.PAGE_EXECUTE_READWRITE, out var oldProt))
-                    return false;
-
-                var newBytes = new byte[12];
-                var nb = System.Text.Encoding.ASCII.GetBytes(NewText);
-                Array.Copy(nb, newBytes, nb.Length);
-
-                bool ok = Native.WriteProcessMemory(h, addr, newBytes, (IntPtr)newBytes.Length, out var wrote)
-                          && wrote.ToInt64() == newBytes.Length;
-                Native.VirtualProtectEx(h, addr, (IntPtr)16, oldProt, out _);
-
-                if (ok) Log($"[+] [literal] {OldText} -> {NewText} @0x{InProgressLiteralRva:X} (pid={pid})");
-                return ok;
+                return null;
             }
             catch (Exception ex)
             {
-                Log("TryPatchLiteral error: " + ex.Message);
-                return false;
+                Log("ScanPatches error: " + ex.Message);
+                return null;
             }
             finally
             {
@@ -392,7 +631,27 @@ namespace LeaguePatchCollection.RiotHelperLib
             }
         }
 
-        private static bool TryPatchBlob(int pid, uint rva, byte[] expect, byte[] replacement, string why)
+        private static int IndexOfPattern(byte[] data, byte?[] pat, int start = 0)
+        {
+            int n = data.Length, m = pat.Length;
+            for (int i = start; i <= n - m; i++)
+            {
+                if (pat[0] is byte b0 && data[i] != b0) continue;
+                bool ok = true;
+                for (int j = 1; j < m; j++)
+                {
+                    if (pat[j] is byte b && data[i + j] != b)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return i;
+            }
+            return -1;
+        }
+
+        private static bool TryPatchBlob(int pid, uint rva, byte?[] expect, byte[] replacement, string why)
         {
             IntPtr h = IntPtr.Zero;
             try
@@ -443,9 +702,9 @@ namespace LeaguePatchCollection.RiotHelperLib
 
                 for (int i = 0; i < expect.Length; i++)
                 {
-                    if (cur[i] != expect[i])
+                    if (expect[i] is byte e && cur[i] != e)
                     {
-                        Log($"[{why}] 字节不匹配（第 {i} 字节 got {cur[i]:X2}, expect {expect[i]:X2}），跳过");
+                        Log($"[{why}] 字节不匹配（第 {i} 字节 got {cur[i]:X2}, expect {e:X2}），跳过");
                         return false;
                     }
                 }
@@ -466,8 +725,6 @@ namespace LeaguePatchCollection.RiotHelperLib
                     return false;
                 }
 
-                var after = new byte[replacement.Length];
-                Native.ReadProcessMemory(h, addr, after, (IntPtr)after.Length, out got);
                 Log($"[+] [{why}] 0x{rva:X} 写入 {replacement.Length} 字节 (pid={pid})");
                 return true;
             }
@@ -483,7 +740,8 @@ namespace LeaguePatchCollection.RiotHelperLib
         }
 
         private static bool TryPatch(int pid, uint rva, byte expect, byte newByte, string why)
-        {            IntPtr h = IntPtr.Zero;
+        {
+            IntPtr h = IntPtr.Zero;
             try
             {
                 h = Native.OpenProcess(Native.PROCESS_ALL, false, pid);
