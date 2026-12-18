@@ -56,15 +56,16 @@ namespace LeaguePatchCollection
 
             await LeagueProxy.Start();
 
-            // LPC 一打开就挂上 LeagueClient 补丁线程：不再依赖用户先点 LAUNCH CLIENT。
-            // 线程内部用特征扫描定位（不写死 RVA），LeagueClient 每次启动都会自动打补丁。
+            // 不再自动挂补丁线程：只有点击 LAUNCH CLIENT 才会开启一次性绕过会话。
+            // 同时清理上一次旧版本可能遗留的持久化绕过（空壳服务 / yaml / payload），
+            // 保证“只打开软件不点启动”时系统处于正常 Vanguard 检查状态。
             try
             {
-                Trace.WriteLine("[VG] auto patcher on shown: " + VanguardBypass.StartLcuPatcher());
+                VanguardBypass.CleanupStaleState("lpc-shown");
             }
             catch (Exception ex)
             {
-                Trace.WriteLine("[VG] auto patcher failed: " + ex.Message);
+                Trace.WriteLine("[VG] cleanup stale state failed: " + ex.Message);
             }
 
             await Task.Delay(1000);
@@ -163,6 +164,18 @@ namespace LeaguePatchCollection
                 catch { }
             }
 
+            // 每次点击启动前先把上一次会话残留（旧监视器/线程/空壳服务/yaml/payload）清干净，
+            // 避免旧会话的监视器在本次启动过程中误触发还原。
+            try
+            {
+                string reset = VanguardBypass.EndSession(killClients: false, "before-launch");
+                Trace.WriteLine("[INFO] vanguard previous session reset: " + reset);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("[WARN] previous session reset failed: " + ex.Message);
+            }
+
             // 关掉产品元数据里的 vanguard 依赖并锁只读。
             // 这是让“VG 已卸载”的机器还能保持 Play 的关键：依赖一旦是 false，
             // 客户端就不会去碰 vgk/vgc/vgrl 那条检查链，也就不会弹 Install Vanguard。
@@ -216,6 +229,7 @@ namespace LeaguePatchCollection
             StartButton.Enabled = false;
             string originalText = StartButton.Text;
             StartButton.Text = "LAUNCHING...";
+            bool sessionStarted = false;
 
             try
             {
@@ -235,10 +249,27 @@ namespace LeaguePatchCollection
                 catch { }
                 if (proc == null)
                 {
+                    VanguardBypass.EndSession(killClients: false, "launch-failed");
                     MessageBox.Show(
                         "无法启动 Riot Client。\r\n\r\n" + (RiotClient.LastError ?? "原因未知。"),
                         "League Patch Collection", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
+                }
+
+                // 会话监视：只在本次启动有效。用户关闭客户端（LeagueClient / Riot 全退出）时
+                // 自动结束会话并还原所有持久化改动（空壳服务、product_settings.yaml、payload、临时文件），
+                // 下次再打开就是正常 Vanguard 检查，需要安装/更新 Vanguard。
+                try
+                {
+                    string watch = VanguardBypass.StartSessionWatch(proc);
+                    Trace.WriteLine("[INFO] vanguard " + watch);
+                    File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"),
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " " + watch + Environment.NewLine);
+                    sessionStarted = true;
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine("[WARN] session watch start failed: " + ex.Message);
                 }
                 // 按 Hextech 的方式：启动后等待 LCU 就绪（读取 lockfile 拿 port/password），
                 // 确认客户端真的起来，而不是“点一下没反应”。
@@ -260,6 +291,10 @@ namespace LeaguePatchCollection
             catch (Exception ex)
             {
                 Trace.WriteLine($" [ERROR] StartButton_Click failed: {ex}");
+                if (!sessionStarted)
+                {
+                    try { VanguardBypass.EndSession(killClients: false, "launch-error"); } catch { }
+                }
                 MessageBox.Show("启动游戏时出错：\r\n" + ex.Message, "League Patch Collection",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
@@ -272,13 +307,10 @@ namespace LeaguePatchCollection
 
         private void CloseClientsButton_Click(object sender, EventArgs e)
         {
-            // 先杀进程：注入的模块随进程释放；安装目录里的历史残骸也正是因为进程占用才删不掉
-            VanguardBypass.StopLcuPatcher();
-            ProcessUtil.TerminateRiotServices();
-
             try
             {
-                string un = VanguardBypass.Undeploy();
+                // 结束会话：杀客户端（卸载内存补丁）+ 删除空壳服务 + 还原 yaml + 删 payload/临时文件
+                string un = VanguardBypass.EndSession(killClients: true, "close-clients-button");
                 Trace.WriteLine("[INFO] vanguard bypass teardown: " + un);
                 try
                 {
@@ -291,6 +323,29 @@ namespace LeaguePatchCollection
             {
                 Trace.WriteLine("[WARN] vanguard bypass teardown failed: " + ex.Message);
             }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            // 关闭 LPC 时不留下任何持久化绕过：
+            //   - 若本次会话仍在生效，顺带终止 Riot/League 进程（让内存里的 vghook/补丁随进程消失）
+            //   - 无论是否在会话中，都还原空壳服务、yaml、payload、临时文件
+            try
+            {
+                bool active = VanguardBypass.IsSessionActive;
+                string report = VanguardBypass.EndSession(killClients: active, "lpc-closing");
+                try
+                {
+                    File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"),
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " lpc-closing teardown (active=" + active + "): " + report + Environment.NewLine);
+                }
+                catch { }
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("[WARN] OnFormClosing vanguard teardown failed: " + ex.Message);
+            }
+            base.OnFormClosing(e);
         }
 
         private async void RestartUXbutton_Click(object sender, EventArgs e)
@@ -694,6 +749,15 @@ namespace LeaguePatchCollection
                     sb.AppendLine("  patcher: " + VanguardBypass.StartLcuPatcher());
                     var p = VanguardBypass.LaunchInjected(null, false);
                     sb.AppendLine(p == null ? "  LAUNCH FAILED" : $"  LAUNCHED pid={p.Id}");
+                    if (p != null)
+                    {
+                        sb.AppendLine("  " + VanguardBypass.StartSessionWatch(p));
+                        VanguardBypass.WaitUntilSessionEnds();
+                    }
+                    else
+                    {
+                        VanguardBypass.EndSession(false, "cli-launch-failed");
+                    }
                     try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "lpc.log"), sb.ToString()); } catch { }
                     Trace.Write(sb.ToString());
                     Environment.ExitCode = p == null ? 1 : 0;

@@ -90,6 +90,13 @@ namespace LeaguePatchCollection.RiotHelperLib
         private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "lpc.log");
         private static CancellationTokenSource? _cts;
         private static Task? _worker;
+        private static readonly object SessionLock = new();
+        private static CancellationTokenSource? _sessionWatchCts;
+        private static Task? _sessionWatchTask;
+        private static volatile bool _sessionActive;
+
+        /// <summary>当前是否处于“点击 LAUNCH CLIENT 打开的绕过会话”中。</summary>
+        public static bool IsSessionActive => _sessionActive;
 
         private static void Log(string s)
         {
@@ -402,6 +409,213 @@ namespace LeaguePatchCollection.RiotHelperLib
             var report = CleanInstallDirResidue();
             Log("Undeploy: " + report);
             return report;
+        }
+
+        // ---------------- 会话级生命周期：结束即还原 ----------------
+
+        /// <summary>
+        /// 删除释放到 %LOCALAPPDATA%\LeaguePatchCollection\hook 的 vghook*.dll。
+        /// 属于本次会话的临时文件，会话结束就该清掉，不能留下来。
+        /// </summary>
+        private static string CleanupPayload()
+        {
+            try
+            {
+                var dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "LeaguePatchCollection", "hook");
+                if (!Directory.Exists(dir)) return "[clean] no hook dir";
+
+                int removed = 0, failed = 0;
+                foreach (var f in Directory.GetFiles(dir))
+                {
+                    if (!Path.GetFileName(f).StartsWith("vghook", StringComparison.OrdinalIgnoreCase)) continue;
+                    bool ok = false;
+                    for (int i = 0; i < 8 && !ok; i++)
+                    {
+                        try { File.Delete(f); } catch { }
+                        ok = !File.Exists(f);
+                        if (!ok) Thread.Sleep(250);
+                    }
+                    if (ok) removed++; else failed++;
+                }
+                try
+                {
+                    if (Directory.Exists(dir) && Directory.GetFiles(dir).Length == 0 && Directory.GetDirectories(dir).Length == 0)
+                        Directory.Delete(dir);
+                }
+                catch { }
+                return failed == 0
+                    ? $"[clean] removed {removed} payload(s)"
+                    : $"[warn] {failed} payload(s) still locked";
+            }
+            catch (Exception ex)
+            {
+                return "[error] " + ex.Message;
+            }
+        }
+
+        /// <summary>删除 vghook.dll 在 %TEMP% 下生成的 vghook_*.yaml 临时副本。</summary>
+        private static string CleanupTempHookFiles()
+        {
+            try
+            {
+                int removed = 0, failed = 0;
+                foreach (var f in Directory.GetFiles(Path.GetTempPath(), "vghook_*.yaml"))
+                {
+                    try { File.Delete(f); removed++; }
+                    catch { failed++; }
+                }
+                return failed == 0
+                    ? $"[clean] removed {removed} temp yaml(s)"
+                    : $"[warn] {failed} temp yaml(s) still locked";
+            }
+            catch (Exception ex)
+            {
+                return "[error] " + ex.Message;
+            }
+        }
+
+        /// <summary>
+        /// 只清理磁盘上的持久化残留（空壳服务、product_settings.yaml、payload、临时文件），
+        /// 不动进程。用于软件启动时兜底清理上一次异常退出留下的东西，确保“只打开软件、
+        /// 不点 LAUNCH CLIENT”时系统仍是正常状态。
+        /// </summary>
+        public static string CleanupStaleState(string reason)
+        {
+            string service = VanguardServiceStub.Remove();
+            string yaml = VanguardDependencyPatcher.Restore();
+            string payload = CleanupPayload();
+            string temp = CleanupTempHookFiles();
+            string residue = CleanInstallDirResidue();
+            string report =
+                $"cleanup({reason}) service=[{service.Replace("\r\n", " ").Trim()}] " +
+                $"yaml=[{yaml.Replace("\r\n", " ").Trim()}] payload=[{payload}] temp=[{temp}] residue=[{residue}]";
+            Log(report);
+            return report;
+        }
+
+        /// <summary>
+        /// 启动“会话监视”：用户关闭客户端后自动结束本次绕过并还原所有持久化改动，
+        /// 确保再次打开客户端时走正常 Vanguard 检查（需要安装/更新 Vanguard）。
+        /// </summary>
+        public static string StartSessionWatch(Process launched)
+        {
+            lock (SessionLock)
+            {
+                CancelSessionWatch();
+                _sessionActive = true;
+                _sessionWatchCts = new CancellationTokenSource();
+                var token = _sessionWatchCts.Token;
+                _sessionWatchTask = Task.Run(() => SessionWatchLoop(launched, token), token);
+                string msg = $"[ok] session watch started (pid={launched.Id})";
+                Log(msg);
+                return msg;
+            }
+        }
+
+        /// <summary>只取消监视任务，不触发还原（用于重启新会话前）。</summary>
+        public static void CancelSessionWatch()
+        {
+            var cts = _sessionWatchCts;
+            _sessionWatchCts = null;
+            _sessionWatchTask = null;
+            try { cts?.Cancel(); } catch { }
+            try { cts?.Dispose(); } catch { }
+        }
+
+        /// <summary>CLI 自测入口用：阻塞到会话结束（期间监视器已自动还原）。</summary>
+        public static void WaitUntilSessionEnds()
+        {
+            while (_sessionActive)
+                Thread.Sleep(500);
+        }
+
+        private static async Task SessionWatchLoop(Process launched, CancellationToken token)
+        {
+            bool seenLeague = false;
+            long goneSince = 0;
+            string? reason = null;
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    bool leagueUp = false;
+                    try { leagueUp = Process.GetProcessesByName("LeagueClient").Length > 0; } catch { }
+                    if (leagueUp)
+                    {
+                        seenLeague = true;
+                        goneSince = 0;
+                    }
+                    else if (seenLeague)
+                    {
+                        if (goneSince == 0) goneSince = Environment.TickCount64;
+                        else if (Environment.TickCount64 - goneSince >= 2500)
+                        {
+                            reason = "league-client-closed";
+                            break;
+                        }
+                    }
+
+                    bool alive = false;
+                    try { alive = !launched.HasExited; } catch { }
+                    bool anyRiot = false;
+                    foreach (var n in new[] { "RiotClientServices", "Riot Client", "LeagueClient", "LeagueClientUx" })
+                    {
+                        try { if (Process.GetProcessesByName(n).Length > 0) { anyRiot = true; break; } } catch { }
+                    }
+                    if (!alive && !anyRiot)
+                    {
+                        reason = "riot-processes-closed";
+                        break;
+                    }
+
+                    await Task.Delay(500, token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { Log("SessionWatch error: " + ex.Message); }
+
+            if (reason != null && !token.IsCancellationRequested)
+            {
+                Log("session end detected: " + reason);
+                EndSession(killClients: true, reason);
+            }
+        }
+
+        /// <summary>
+        /// 结束当前绕过会话并还原：
+        ///   1) 停止 LCU 补丁线程与监视器
+        ///   2) 可选地终止 Riot/League 进程（卸载内存里的 vghook 与内存补丁）
+        ///   3) 删除 vgk/vgc 的 LpcStub 空壳服务
+        ///   4) vanguard: false -> true，除去本程序加的只读/Deny
+        ///   5) 删除 payload DLL、%TEMP%\vghook_*.yaml、安装目录残骸
+        /// </summary>
+        public static string EndSession(bool killClients, string reason)
+        {
+            lock (SessionLock)
+            {
+                CancelSessionWatch();
+                StopLcuPatcher();
+                if (killClients)
+                    ProcessUtil.TerminateRiotServices();
+
+                string service = VanguardServiceStub.Remove();
+                string yaml = VanguardDependencyPatcher.Restore();
+                string payload = CleanupPayload();
+                string temp = CleanupTempHookFiles();
+                string residue = CleanInstallDirResidue();
+                bool wasActive = _sessionActive;
+                _sessionActive = false;
+
+                string report =
+                    $"end-session({reason}, active={wasActive}) " +
+                    $"service=[{service.Replace("\r\n", " ").Trim()}] " +
+                    $"yaml=[{yaml.Replace("\r\n", " ").Trim()}] " +
+                    $"payload=[{payload}] temp=[{temp}] residue=[{residue}]";
+                Log(report);
+                return report;
+            }
         }
 
         // ---------------- LeagueClient 内存补丁 ----------------

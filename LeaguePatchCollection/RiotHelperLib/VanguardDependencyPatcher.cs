@@ -6,6 +6,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace LeaguePatchCollection.RiotHelperLib
 {
@@ -109,6 +110,70 @@ namespace LeaguePatchCollection.RiotHelperLib
                     var fi = new FileInfo(path);
                     if (fi.IsReadOnly) fi.IsReadOnly = false;
                     sb.AppendLine("[unlocked] " + path);
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine("[error] " + path + " -> " + ex.Message);
+                }
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 会话结束时的还原：去掉本程序加的只读 / Deny ACE，把 vanguard 改回 true。
+        /// 和 Apply() 配对使用；这样用户关闭客户端后再打开，Riot Client 会按正常流程
+        /// 检查并提示安装 / 更新 Vanguard，而不是继续走绕过。
+        /// </summary>
+        public static string Restore()
+        {
+            var sb = new StringBuilder();
+            foreach (string path in ProductSettingsPaths)
+            {
+                try
+                {
+                    if (!File.Exists(path))
+                    {
+                        sb.AppendLine("[skip] not found: " + path);
+                        continue;
+                    }
+
+                    string acl = ClearDenyAces(path);
+                    if (acl.Length > 0)
+                        sb.AppendLine("[acl] " + acl);
+
+                    Exception? last = null;
+                    bool done = false;
+                    for (int i = 0; i < 10 && !done; i++)
+                    {
+                        try
+                        {
+                            var fi = new FileInfo(path);
+                            if (fi.IsReadOnly) fi.IsReadOnly = false;
+
+                            string text = File.ReadAllText(path, Encoding.UTF8);
+                            string restored = Regex.Replace(text, @"(\r?\n\s*vanguard:\s*)false", "${1}true");
+                            if (restored != text)
+                            {
+                                File.WriteAllText(path, restored, new UTF8Encoding(false));
+                                sb.AppendLine("[restored] vanguard -> true: " + path);
+                            }
+                            else
+                            {
+                                sb.AppendLine("[unchanged] vanguard already true: " + path);
+                            }
+
+                            fi.Refresh();
+                            if (fi.IsReadOnly) fi.IsReadOnly = false;
+                            done = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            last = ex;
+                            Thread.Sleep(500);
+                        }
+                    }
+                    if (!done)
+                        sb.AppendLine("[error] " + path + " -> " + (last?.Message ?? "unknown"));
                 }
                 catch (Exception ex)
                 {
